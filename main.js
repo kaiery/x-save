@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name        x'save
-// @version     1.0.4-2026.12.04
+// @version     1.0.5-2026.12.04
 // @namespace   kaiery.xsave
 // @description 为 X/Twitter 添加图片与视频下载按钮，支持多码率直链复制、HLS 音视频合并、下载历史和进度日志。
 // @match       https://twitter.com/*
@@ -29,7 +29,7 @@ const {
 } = readDiagnosticPreferences();
 const downloadDiagnostics = createDownloadDiagnostics();
 downloadDiagnostics.info(null, "脚本开始运行", {
-  version: "1.0.4-2026.12.04",
+  version: "1.0.5-2026.12.04",
   hlsLibraryLoaded: typeof Mediabunny !== "undefined"
 });
 const {
@@ -2419,6 +2419,7 @@ function readLocalizedLabels() {
 }
 function definePostContext() {
   class PostContext {
+    static postContainerSelector = `article, [role="article"], [data-testid="tweet"]`;
     constructor({
       elem: contentElement,
       url: resourceAddress
@@ -2432,13 +2433,13 @@ function definePostContext() {
       }
     }
     static fromDescendant(descendantElement) {
-      const resourceAddress = descendantElement.closest(`a[href^="/"]`)?.href;
-      if (resourceAddress && resourceAddress.includes("/status/")) {
+      const resourceAddress = descendantElement.closest(`a[href*="/status/"]`)?.href;
+      if (PostContext.getPostId(resourceAddress)) {
         return new PostContext({
           url: resourceAddress
         });
       }
-      const contentElement = descendantElement.closest(`[data-testid="tweet"]`);
+      const contentElement = descendantElement.closest(PostContext.postContainerSelector);
       if (!contentElement) {
         traceEnabled && console.log("[ujs][Tweet.of]", "No-tweet elem");
       }
@@ -2451,21 +2452,22 @@ function definePostContext() {
         traceEnabled && console.log("[ujs][Tweet.getUrl]", "Opened full screen image");
         return location.href;
       }
-      const postTimestampAnchor = [...contentElement.querySelectorAll("a")].find(candidateEntry => {
-        return candidateEntry.childNodes[0]?.nodeName === "TIME";
+      const postPermalinks = [...contentElement.querySelectorAll(`a[href*="/status/"]`)].filter(anchor => {
+        return anchor.closest(PostContext.postContainerSelector) === contentElement && PostContext.getPostId(anchor.href);
       });
-      if (postTimestampAnchor) {
-        traceEnabled && console.log("[ujs][Tweet.getUrl]", "Quoted/Re Tweet");
-        return postTimestampAnchor.href;
+      const timestampLink = postPermalinks.find(anchor => anchor.querySelector("time"));
+      return timestampLink?.href ?? postPermalinks[0]?.href ?? location.href;
+    }
+    static getPostId(resourceAddress) {
+      if (resourceAddress) {
+        return resourceAddress.match(/^https:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/(?:[a-z0-9_]+|i\/web)\/status\/(\d+)(?=[/?#]|$)/i)?.[1];
       }
-      traceEnabled && console.log("[ujs][Tweet.getUrl]", "Unreachable");
-      return location.href;
     }
     get author() {
       return this.url.match(/(?<=(twitter|x)\.com\/).+?(?=\/)/)?.[0];
     }
     get id() {
-      return this.url.match(/(?<=\/status\/)\d+/)?.[0];
+      return PostContext.getPostId(this.url);
     }
   }
   return PostContext;
