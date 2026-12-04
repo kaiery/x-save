@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name        x'save
-// @version     1.0.2-2026.11.20
+// @version     1.0.3-2026.12.04
 // @namespace   kaiery.xsave
 // @description 为 X/Twitter 添加图片与视频下载按钮，支持多码率直链复制、HLS 音视频合并、下载历史和进度日志。
 // @match       https://twitter.com/*
@@ -29,7 +29,7 @@ const {
 } = readDiagnosticPreferences();
 const downloadDiagnostics = createDownloadDiagnostics();
 downloadDiagnostics.info(null, "脚本开始运行", {
-  version: "1.0.2-2026.11.19",
+  version: "1.0.3-2026.12.04",
   hlsLibraryLoaded: typeof Mediabunny !== "undefined"
 });
 const {
@@ -1018,14 +1018,15 @@ function definePageEnhancements() {
     return imageElement.width < 140;
   }
   class MediaActions {
+    static handledImages = new WeakSet();
+    static handledVideos = new WeakSet();
     static async scanImageElements() {
       traceEnabled && console.log("[ujs][imagesHandler]");
-      const visibleImageElements = document.querySelectorAll(`img:not([data-handled]):not([src$=".svg"])`);
+      const visibleImageElements = document.querySelectorAll(`img:not([src$=".svg"])`);
       for (const imageElement of visibleImageElements) {
-        imageElement.dataset.handled = "true";
-      }
-      for (const imageElement of visibleImageElements) {
-        if (await shouldIgnoreSmallImage(imageElement)) {
+        if (MediaActions.handledImages.has(imageElement)) continue;
+        MediaActions.handledImages.add(imageElement);
+        if (await shouldIgnoreSmallImage(imageElement) || !imageElement.isConnected) {
           continue;
         }
         traceEnabled && console.log("[ujs][imagesHandler]", {
@@ -1083,25 +1084,21 @@ function definePageEnhancements() {
     static posterSequenceByPost = new WeakMap();
     static playerSequenceByPost = new WeakMap();
     static async scanVideoPlayers() {
-      const videoDescriptors = document.querySelectorAll("video:not([data-handled])");
+      const videoDescriptors = document.querySelectorAll("video");
       for (const videoElement of videoDescriptors) {
-        if (videoElement.dataset.handled) {
-          continue;
-        }
-        videoElement.dataset.handled = "true";
+        if (MediaActions.handledVideos.has(videoElement) || !videoElement.isConnected) continue;
         traceEnabled && console.log("[ujs][videoHandler][video]", videoElement);
+        const videoPlayerContainer = videoElement.closest(`[data-testid="videoComponent"]`);
+        const controlMountPoint = videoPlayerContainer?.parentElement ?? videoElement.parentElement;
+        if (!controlMountPoint) continue;
+        MediaActions.handledVideos.add(videoElement);
         const posterAddress = videoElement.getAttribute("poster");
         const downloadControl = DownloadControls.buildDownloadControl({
           url: posterAddress,
           isVideo: true
         });
         downloadControl.addEventListener("click", MediaActions.handleVideoSaveClick);
-        const videoPlayerContainer = videoElement.closest(`[data-testid="videoComponent"]`);
-        if (videoPlayerContainer) {
-          videoPlayerContainer.parentElement.append(downloadControl);
-        } else {
-          videoElement.parentElement.parentElement.parentElement.after(downloadControl);
-        }
+        controlMountPoint.append(downloadControl);
         const resolvedPostContext = PostContext.fromDescendant(downloadControl);
         const referencedPostKey = resolvedPostContext.id;
         const postContainerElement = resolvedPostContext.elem;
@@ -1115,13 +1112,8 @@ function definePageEnhancements() {
             lookupTable.set(postContainerElement, videoSequencePosition);
           }
         } else {
-          await waitForMilliseconds(10);
-          const matchedEntry = location.pathname.match(/(?<=\/video\/)\d/);
-          if (!matchedEntry) {
-            traceEnabled && console.log("[ujs][videoHandler] missed match for match");
-          }
-          videoSequencePosition = Number(matchedEntry[0]) - 1;
-          console.warn("[ujs][videoHandler] videoIndex", videoSequencePosition);
+          const matchedEntry = location.pathname.match(/\/video\/(\d+)(?:\/|$)/);
+          if (matchedEntry) videoSequencePosition = Math.max(0, Number(matchedEntry[1]) - 1);
         }
         const previouslySaved = VideoSaveRegistry.containsVideoSave({
           tweetId: referencedPostKey,
@@ -1962,7 +1954,8 @@ li[role="listitem"]:hover .ujs-btn-download {
 article[role=article]:hover .ujs-btn-download {
     opacity: 1;
 }
-div[aria-label="${imageAccessibilityLabel}"]:hover .ujs-btn-download {
+div[aria-label="${imageAccessibilityLabel}"]:hover .ujs-btn-download,
+:hover > .ujs-btn-download {
     opacity: 1;
 }
 .ujs-btn-download.ujs-downloaded {
