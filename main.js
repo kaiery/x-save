@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name        x'save
-// @version     1.0.3-2026.12.04
+// @version     1.0.4-2026.12.04
 // @namespace   kaiery.xsave
 // @description 为 X/Twitter 添加图片与视频下载按钮，支持多码率直链复制、HLS 音视频合并、下载历史和进度日志。
 // @match       https://twitter.com/*
@@ -29,7 +29,7 @@ const {
 } = readDiagnosticPreferences();
 const downloadDiagnostics = createDownloadDiagnostics();
 downloadDiagnostics.info(null, "脚本开始运行", {
-  version: "1.0.3-2026.12.04",
+  version: "1.0.4-2026.12.04",
   hlsLibraryLoaded: typeof Mediabunny !== "undefined"
 });
 const {
