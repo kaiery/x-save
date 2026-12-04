@@ -2539,11 +2539,14 @@ function definePostService() {
           status: receivedResponse.status,
           ok: receivedResponse.ok
         });
-        serviceDocument = await receivedResponse.json();
         if (!receivedResponse.ok) {
+          serviceDocument = await receivedResponse.json().catch(() => null);
           const serviceFailureSummary = serviceDocument?.errors?.map(failureCause => failureCause.message).filter(Boolean).join("; ");
-          throw new Error(`Twitter API HTTP ${receivedResponse.status}${serviceFailureSummary ? ": " + serviceFailureSummary : ""}`);
+          const requestFailure = new Error(`Twitter API HTTP ${receivedResponse.status}${serviceFailureSummary ? ": " + serviceFailureSummary : ""}`);
+          requestFailure.status = receivedResponse.status;
+          throw requestFailure;
         }
+        serviceDocument = await receivedResponse.json();
         if (receivedResponse.ok) {
           traceEnabled && console.log("[ujs][apiRequest]", "Cache API request", normalizedResourceLocation);
           PostService.evictOldestServiceDocument();
@@ -2578,16 +2581,16 @@ function definePostService() {
       };
     }
     static decodeSinglePost(serviceDocument, referencedPostKey) {
-      let postResultDocument = serviceDocument?.data?.tweetResult?.result;
+      let postResultDocument = (serviceDocument?.data?.tweetResult ?? serviceDocument?.data?.tweet_result_by_rest_id)?.result;
       if (postResultDocument?.tweet) {
         postResultDocument = postResultDocument.tweet;
       }
-      if (!postResultDocument?.legacy || !postResultDocument.core?.user_results?.result) {
+      const postCreatorDocument = postResultDocument?.core?.user_results?.result;
+      if (!postCreatorDocument || (!postResultDocument.legacy && !postResultDocument.details)) {
         const serviceFailureSummary = serviceDocument?.errors?.map(failureCause => failureCause.message).filter(Boolean).join("; ");
         throw new Error(`No accessible tweet data for ${referencedPostKey}. ${serviceFailureSummary || "Check login and tweet visibility."}`);
       }
-      const postCreatorDocument = postResultDocument.core.user_results.result;
-      const legacyPostFields = postResultDocument.legacy;
+      const legacyPostFields = postResultDocument.legacy ?? {};
       return {
         tweetResult: postResultDocument,
         tweetLegacy: legacyPostFields,
@@ -2596,7 +2599,9 @@ function definePostService() {
     }
     static decodeMediaDescriptors(postResultDocument, legacyPostFields, postCreatorDocument) {
       let rawMediaDescriptors = [];
-      if (legacyPostFields.extended_entities && legacyPostFields.extended_entities.media) {
+      if (Array.isArray(postResultDocument.media_entities2) && postResultDocument.media_entities2.length) {
+        rawMediaDescriptors = postResultDocument.media_entities2;
+      } else if (legacyPostFields.extended_entities && legacyPostFields.extended_entities.media) {
         rawMediaDescriptors = legacyPostFields.extended_entities.media;
       } else if ("card" in postResultDocument) {
         try {
@@ -2652,7 +2657,7 @@ function definePostService() {
             preferredMediaAddress = `${mediaAddressStem}?format=${sourceFileSuffix}&name=orig`;
           }
         }
-        const sourceCreatorHandle = postCreatorDocument.legacy.screen_name;
+        const sourceCreatorHandle = postCreatorDocument.legacy?.screen_name || postCreatorDocument.core?.screen_name;
         const sourcePostIdentifier = postResultDocument.rest_id || legacyPostFields.id_str;
         const normalizedMediaPosition = mediaCategoryCounters[mediaCategory];
         const originalMediaPosition = mediaCategoryCounters[originalMediaCategory];
@@ -2662,7 +2667,8 @@ function definePostService() {
         const expandedPostAddress = mediaDescriptor.expanded_url;
         const displayPostAddress = mediaDescriptor.display_url;
         const redirectedPostAddress = mediaDescriptor.url;
-        const sourcePostText = legacyPostFields.full_text.replace(` ${mediaDescriptor.url}`, "");
+        const postText = legacyPostFields.full_text ?? postResultDocument.details?.full_text ?? "";
+        const sourcePostText = mediaDescriptor.url ? postText.replace(` ${mediaDescriptor.url}`, "") : postText;
         const selectedMediaDescriptor = {
           screen_name: sourceCreatorHandle,
           tweet_id: sourcePostIdentifier,
@@ -2689,11 +2695,28 @@ function definePostService() {
       return mediaDescriptors;
     }
     static async readPostMediaDescriptors(referencedPostKey, downloadTaskKey) {
+      if (!/^\d+$/.test(referencedPostKey)) throw new Error("无法识别推文，请打开推文详情后重试。");
       const resourceAddress = PostService.buildSinglePostRequest(referencedPostKey);
+      const postPageAddress = `https://${platformHostLabel}.com/i/status/${referencedPostKey}`;
       if (downloadTaskKey) downloadDiagnostics.info(downloadTaskKey, "开始获取视频信息", {
         tweetId: referencedPostKey
       });
-      const serviceDocument = await PostService.requestServiceDocument(resourceAddress, downloadTaskKey);
+      let serviceDocument = PostService.cachedServiceDocuments.get(postPageAddress);
+      if (!serviceDocument) {
+        try {
+          serviceDocument = await PostService.requestServiceDocument(resourceAddress, downloadTaskKey);
+        } catch (requestFailure) {
+          if (![400, 404, 410, 422].includes(requestFailure.status)) throw requestFailure;
+          downloadDiagnostics.info(downloadTaskKey, "推文接口请求失败，尝试读取推文页面", { status: requestFailure.status });
+          try {
+            serviceDocument = await PostService.readPostPageDocument(postPageAddress, referencedPostKey);
+          } catch (pageFailure) {
+            throw new Error(`${requestFailure.message}。推文页面读取失败：${pageFailure.message}`, { cause: pageFailure });
+          }
+          PostService.evictOldestServiceDocument();
+          PostService.cachedServiceDocuments.set(postPageAddress, serviceDocument);
+        }
+      }
       traceEnabled && console.log("[ujs][getTweetMedias]", serviceDocument, JSON.stringify(serviceDocument));
       const {
         tweetResult: postResultDocument,
@@ -2706,9 +2729,10 @@ function definePostService() {
         if ("tweet" in quotedPostResult) {
           quotedPostResult = quotedPostResult.tweet;
         }
-        const quotedLegacyPostFields = quotedPostResult.legacy;
-        const quotedPostCreator = quotedPostResult.core.user_results.result;
-        resolvedResult = [...resolvedResult, ...PostService.decodeMediaDescriptors(quotedPostResult, quotedLegacyPostFields, quotedPostCreator)];
+        const quotedPostCreator = quotedPostResult.core?.user_results?.result;
+        if (quotedPostCreator) {
+          resolvedResult = [...resolvedResult, ...PostService.decodeMediaDescriptors(quotedPostResult, quotedPostResult.legacy ?? {}, quotedPostCreator)];
+        }
       }
       if (downloadTaskKey) downloadDiagnostics.info(downloadTaskKey, "推文媒体解析完成", {
         mediaCount: resolvedResult.length,
@@ -2720,6 +2744,25 @@ function definePostService() {
         }))
       });
       return resolvedResult;
+    }
+    static async readPostPageDocument(postPageAddress, referencedPostKey) {
+      const response = await performPageRequest(postPageAddress);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const pageMarkup = await response.text();
+      // X serializes the post response as a JSON string inside the page's hydration data.
+      for (const [, serializedResult] of pageMarkup.matchAll(/kind\s*:\s*"Result\.Ok"\s*,\s*value\s*:\s*("(?:[^"\\]|\\[\s\S])*")/g)) {
+        if (!serializedResult.includes("tweet_result_by_rest_id") || !serializedResult.includes(referencedPostKey)) continue;
+        let serviceDocument;
+        try {
+          serviceDocument = JSON.parse(JSON.parse(serializedResult));
+        } catch {
+          continue;
+        }
+        const result = serviceDocument?.data?.tweet_result_by_rest_id?.result;
+        const post = result?.tweet ?? result;
+        if (post?.rest_id === referencedPostKey && post.core?.user_results?.result) return serviceDocument;
+      }
+      throw new Error("页面中没有找到对应的推文数据，请确认当前账号可以查看该推文。");
     }
     static timelineQueryIdentifier = "_8aYOgEDz35BrBcBal1-_w";
     static profileQueryIdentifier = "1VOOyvKkiI3FMmkeDNxM9A";
