@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name        x'save
-// @version     1.0.5-2026.12.04
+// @version     1.0.6-2026.12.10
 // @namespace   kaiery.xsave
 // @description 为 X/Twitter 添加图片与视频下载按钮，支持多码率直链复制、HLS 音视频合并、下载历史和进度日志。
 // @match       https://twitter.com/*
@@ -29,7 +29,7 @@ const {
 } = readDiagnosticPreferences();
 const downloadDiagnostics = createDownloadDiagnostics();
 downloadDiagnostics.info(null, "脚本开始运行", {
-  version: "1.0.5-2026.12.04",
+  version: "1.0.6-2026.12.10",
   hlsLibraryLoaded: typeof Mediabunny !== "undefined"
 });
 const {
@@ -1019,7 +1019,7 @@ function definePageEnhancements() {
   }
   class MediaActions {
     static handledImages = new WeakSet();
-    static handledVideos = new WeakSet();
+    static videoControls = new WeakMap();
     static async scanImageElements() {
       traceEnabled && console.log("[ujs][imagesHandler]");
       const visibleImageElements = document.querySelectorAll(`img:not([src$=".svg"])`);
@@ -1086,19 +1086,25 @@ function definePageEnhancements() {
     static async scanVideoPlayers() {
       const videoDescriptors = document.querySelectorAll("video");
       for (const videoElement of videoDescriptors) {
-        if (MediaActions.handledVideos.has(videoElement) || !videoElement.isConnected) continue;
-        traceEnabled && console.log("[ujs][videoHandler][video]", videoElement);
+        if (!videoElement.isConnected) continue;
         const videoPlayerContainer = videoElement.closest(`[data-testid="videoComponent"]`);
         const controlMountPoint = videoPlayerContainer?.parentElement ?? videoElement.parentElement;
         if (!controlMountPoint) continue;
-        MediaActions.handledVideos.add(videoElement);
-        const posterAddress = videoElement.getAttribute("poster");
+        const posterAddress = videoElement.getAttribute("poster") || undefined;
+        const existingControl = MediaActions.videoControls.get(videoElement);
+        if (existingControl && existingControl.dataset.url === posterAddress) {
+          if (existingControl.parentElement !== controlMountPoint) controlMountPoint.append(existingControl);
+          continue;
+        }
+        existingControl?.remove();
+        traceEnabled && console.log("[ujs][videoHandler][video]", videoElement);
         const downloadControl = DownloadControls.buildDownloadControl({
           url: posterAddress,
           isVideo: true
         });
         downloadControl.addEventListener("click", MediaActions.handleVideoSaveClick);
         controlMountPoint.append(downloadControl);
+        MediaActions.videoControls.set(videoElement, downloadControl);
         const resolvedPostContext = PostContext.fromDescendant(downloadControl);
         const referencedPostKey = resolvedPostContext.id;
         const postContainerElement = resolvedPostContext.elem;
@@ -2587,6 +2593,9 @@ function definePostService() {
       if (postResultDocument?.tweet) {
         postResultDocument = postResultDocument.tweet;
       }
+      if (postResultDocument?.tombstone?.__typename === "BlurredMediaTombstone") {
+        throw new Error("X 未向当前会话提供此帖子的媒体。请先确认视频能在 X 网页中播放。");
+      }
       const postCreatorDocument = postResultDocument?.core?.user_results?.result;
       if (!postCreatorDocument || (!postResultDocument.legacy && !postResultDocument.details)) {
         const serviceFailureSummary = serviceDocument?.errors?.map(failureCause => failureCause.message).filter(Boolean).join("; ");
@@ -2704,6 +2713,7 @@ function definePostService() {
         tweetId: referencedPostKey
       });
       let serviceDocument = PostService.cachedServiceDocuments.get(postPageAddress);
+      let loadedFromPage = false;
       if (!serviceDocument) {
         try {
           serviceDocument = await PostService.requestServiceDocument(resourceAddress, downloadTaskKey);
@@ -2715,8 +2725,7 @@ function definePostService() {
           } catch (pageFailure) {
             throw new Error(`${requestFailure.message}。推文页面读取失败：${pageFailure.message}`, { cause: pageFailure });
           }
-          PostService.evictOldestServiceDocument();
-          PostService.cachedServiceDocuments.set(postPageAddress, serviceDocument);
+          loadedFromPage = true;
         }
       }
       traceEnabled && console.log("[ujs][getTweetMedias]", serviceDocument, JSON.stringify(serviceDocument));
@@ -2725,6 +2734,10 @@ function definePostService() {
         tweetLegacy: legacyPostFields,
         tweetUser: postCreatorDocument
       } = PostService.decodeSinglePost(serviceDocument, referencedPostKey);
+      if (loadedFromPage) {
+        PostService.evictOldestServiceDocument();
+        PostService.cachedServiceDocuments.set(postPageAddress, serviceDocument);
+      }
       let resolvedResult = PostService.decodeMediaDescriptors(postResultDocument, legacyPostFields, postCreatorDocument);
       if (postResultDocument.quoted_status_result && postResultDocument.quoted_status_result.result) {
         let quotedPostResult = postResultDocument.quoted_status_result.result;
@@ -2760,9 +2773,10 @@ function definePostService() {
         } catch {
           continue;
         }
-        const result = serviceDocument?.data?.tweet_result_by_rest_id?.result;
-        const post = result?.tweet ?? result;
+        const postEntry = serviceDocument?.data?.tweet_result_by_rest_id;
+        const post = postEntry?.result?.tweet ?? postEntry?.result;
         if (post?.rest_id === referencedPostKey && post.core?.user_results?.result) return serviceDocument;
+        if (postEntry?.rest_id === referencedPostKey && post?.tombstone?.__typename === "BlurredMediaTombstone") return serviceDocument;
       }
       throw new Error("页面中没有找到对应的推文数据，请确认当前账号可以查看该推文。");
     }
