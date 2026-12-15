@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name        x'save
-// @version     1.0.6-2026.12.10
+// @version     1.0.8-2026.12.16
 // @namespace   kaiery.xsave
-// @description 为 X/Twitter 添加图片与视频下载按钮，支持多码率直链复制、HLS 音视频合并、下载历史和进度日志。
+// @description 为 X/Twitter 添加图片与视频下载按钮，支持多码率直链复制、下载历史和进度日志。高清直链下载失败时，可在「HLS 备用下载」中选择画质，脚本会自动将音视频合并为 MP4。无法打开保存窗口时，自动改用浏览器下载。
 // @match       https://twitter.com/*
 // @match       https://x.com/*
 // @homepageURL
@@ -29,7 +29,7 @@ const {
 } = readDiagnosticPreferences();
 const downloadDiagnostics = createDownloadDiagnostics();
 downloadDiagnostics.info(null, "脚本开始运行", {
-  version: "1.0.6-2026.12.10",
+  version: "1.0.8-2026.12.16",
   hlsLibraryLoaded: typeof Mediabunny !== "undefined"
 });
 const {
@@ -52,6 +52,7 @@ const {
   renderTemplateString: fillFilenamePattern,
   formatSizeWinLike: formatReadableByteCount,
   getVideoLinkOptions: describeVideoSourceChoices,
+  readHlsDownloadChoices,
   copyText: copyAddressToClipboard
 } = createRuntimeUtilities({
   verbose: traceEnabled
@@ -504,7 +505,7 @@ function definePageEnhancements() {
       sourceDropdownToggle.type = "button";
       sourceDropdownToggle.className = "ujs-video-links-toggle";
       sourceDropdownToggle.textContent = "▾";
-      sourceDropdownToggle.title = "显示并复制视频下载地址";
+      sourceDropdownToggle.title = "复制视频地址或使用 HLS 备用下载";
       sourceDropdownToggle.setAttribute("aria-label", sourceDropdownToggle.title);
       sourceDropdownToggle.setAttribute("aria-haspopup", "dialog");
       sourceDropdownToggle.setAttribute("aria-expanded", "false");
@@ -552,11 +553,11 @@ function definePageEnhancements() {
       sourceDropdownPanel.id = `ujs-video-links-menu-${++VideoSourceDropdown.dropdownSerial}`;
       sourceDropdownPanel.className = "ujs-video-links-menu";
       sourceDropdownPanel.setAttribute("role", "dialog");
-      sourceDropdownPanel.setAttribute("aria-label", "视频下载地址");
+      sourceDropdownPanel.setAttribute("aria-label", "视频下载与地址复制");
       const dropdownHeader = document.createElement("div");
       dropdownHeader.className = "ujs-video-links-header";
       const displayTitle = document.createElement("strong");
-      displayTitle.textContent = "视频下载地址";
+      displayTitle.textContent = "视频下载与地址复制";
       const dismissControl = document.createElement("button");
       dismissControl.type = "button";
       dismissControl.className = "ujs-video-links-close";
@@ -596,8 +597,8 @@ function definePageEnhancements() {
           interactionEvent.preventDefault();
           interactionEvent.stopImmediatePropagation();
           VideoSourceDropdown.dismissSourceList(true);
-        } else if (sourceDropdownPanel.contains(document.activeElement) && ["ArrowDown", "ArrowUp", "Home", "End"].includes(interactionEvent.key)) {
-          const sourceChoiceControls = [...sourceChoicesContainer.querySelectorAll(".ujs-video-link-item")];
+        } else if (sourceDropdownPanel.contains(document.activeElement) && !interactionEvent.target.matches?.("select, input") && ["ArrowDown", "ArrowUp", "Home", "End"].includes(interactionEvent.key)) {
+          const sourceChoiceControls = [...sourceChoicesContainer.querySelectorAll("button:enabled, select:enabled")];
           if (!sourceChoiceControls.length) return;
           interactionEvent.preventDefault();
           const entryPosition = sourceChoiceControls.indexOf(document.activeElement);
@@ -620,6 +621,20 @@ function definePageEnhancements() {
       dismissControl.focus({
         preventScroll: true
       });
+      const runningHls = DownloadControls.activeHlsDownloads.get(downloadControl.dataset.downloadTaskId);
+      if (runningHls) {
+        openedDropdown.runningHls = runningHls;
+        const cancelButton = document.createElement("button");
+        cancelButton.type = "button";
+        cancelButton.className = "ujs-video-links-retry ujs-hls-cancel";
+        cancelButton.textContent = "取消 HLS 下载 · " + runningHls.quality;
+        cancelButton.addEventListener("click", () => {
+          runningHls.controller.abort();
+          VideoSourceDropdown.dismissSourceList(true);
+        });
+        sourceChoicesContainer.append(cancelButton);
+        VideoSourceDropdown.alignSourceList(openedDropdown);
+      }
       const downloadTaskKey = downloadDiagnostics.start({
         type: "video-link-menu"
       });
@@ -644,8 +659,17 @@ function definePageEnhancements() {
             VideoSourceDropdown.appendSourceChoice(openedDropdown, sourceChoiceDescriptor, downloadTaskKey);
             entryCount++;
           }
+          if (!runningHls && mediaDescriptor.hls_urls?.length) {
+            VideoSourceDropdown.appendHlsDownload(openedDropdown, mediaDescriptor, postIdentifier);
+          }
         });
-        operationStatus.textContent = entryCount ? "点击一项复制完整地址；HLS 地址需要分片合并。" : "此视频未提供可用的 MP4 或 HLS 地址。";
+        if (runningHls) {
+          operationStatus.textContent = runningHls.browserSave
+            ? "正在合并，请保持页面打开。完成后可在浏览器下载列表中查看。"
+            : "正在写入所选文件，请保持页面打开。";
+        } else {
+          operationStatus.textContent = entryCount ? "点击地址条目即可复制完整链接。" : "此视频未提供可用的 MP4 或 HLS 地址。";
+        }
         downloadDiagnostics.info(downloadTaskKey, "下载地址列表已显示", {
           count: entryCount
         });
@@ -666,6 +690,59 @@ function definePageEnhancements() {
         downloadDiagnostics.error(downloadTaskKey, "获取下载地址失败", downloadDiagnostics.errorDetails(failureCause));
         VideoSourceDropdown.alignSourceList(openedDropdown);
       }
+    }
+    static appendHlsDownload(openedDropdown, mediaDescriptor, postIdentifier) {
+      const { list, status, btn } = openedDropdown;
+      const row = document.createElement("div");
+      row.className = "ujs-hls-download";
+      const action = document.createElement("button");
+      action.type = "button";
+      action.textContent = "HLS 备用下载 · 选择画质";
+      row.append(action);
+      list.append(row);
+      let choices;
+      const quality = document.createElement("select");
+      quality.setAttribute("aria-label", "HLS 下载画质");
+      const startDownload = async (browserOnly = false) => {
+        if (action.disabled) return;
+        action.disabled = true;
+        openedDropdown.manual.hidden = true;
+        delete status.dataset.state;
+        try {
+          if (btn.classList.contains("ujs-downloading")) throw new Error("当前视频正在下载，请勿重复操作。");
+          if (!choices) {
+            status.textContent = "正在读取 HLS 画质…";
+            choices = await readHlsDownloadChoices(mediaDescriptor.hls_urls);
+            if (VideoSourceDropdown.visibleDropdown !== openedDropdown) return;
+            for (const choice of choices) quality.add(new Option(choice.label));
+            row.prepend(quality);
+            action.textContent = "下载 MP4";
+            status.textContent = "如果无法打开保存窗口，合并后会自动交给浏览器下载。请保持页面打开。";
+            VideoSourceDropdown.alignSourceList(openedDropdown);
+            quality.focus();
+            return;
+          }
+          await MediaActions.saveHlsChoice(openedDropdown, mediaDescriptor, postIdentifier, choices[quality.selectedIndex], browserOnly);
+        } catch (error) {
+          if (VideoSourceDropdown.visibleDropdown !== openedDropdown) return;
+          if (choices && error?.name === "AbortError") {
+            status.textContent = "已取消保存。";
+            const browserAction = document.createElement("button");
+            browserAction.type = "button";
+            browserAction.className = "ujs-video-links-retry ujs-hls-browser";
+            browserAction.textContent = "改用浏览器下载";
+            browserAction.addEventListener("click", () => startDownload(true));
+            status.append(browserAction);
+          } else {
+            status.dataset.state = "error";
+            status.textContent = error.message;
+          }
+          VideoSourceDropdown.alignSourceList(openedDropdown);
+        } finally {
+          action.disabled = false;
+        }
+      };
+      action.addEventListener("click", () => startDownload());
     }
     static appendSourceChoice(openedDropdown, sourceChoiceDescriptor, downloadTaskKey) {
       const sourceChoiceControl = document.createElement("button");
@@ -727,6 +804,7 @@ function definePageEnhancements() {
   }
   class DownloadControls {
     static activeVideoDownloads = new Map();
+    static activeHlsDownloads = new Map();
     static attachVideoDownload(downloadControl, postIdentifier, videoSequencePosition = 0) {
       if (!postIdentifier || downloadControl.dataset.isMultiMedia) return;
       const mediaIdentity = downloadControl.dataset.url ? stripAddressQuery(downloadControl.dataset.url) : `video:${videoSequencePosition}`;
@@ -852,7 +930,11 @@ function definePageEnhancements() {
         controlProgressIndicator.style.cssText = "--progress: " + Math.max(0, Math.min(1, completedPortion)) * 90 + "%";
         controlProgressIndicator.dataset.downloaded = transferredByteCount;
         controlProgressIndicator.dataset.total = expectedTotalCount;
-        if (Number.isFinite(completionRatio)) {
+        const hlsTask = DownloadControls.activeHlsDownloads.get(downloadControl.dataset.downloadTaskId);
+        if (hlsTask) {
+          const saveMode = hlsTask.browserSave ? "合并完成后由浏览器下载" : "正在写入所选文件";
+          downloadControl.title = `HLS · ${hlsTask.quality}\n${saveMode} · ${Math.floor(completedPortion * 100)}% (${formatReadableByteCount(transferredByteCount)})`;
+        } else if (Number.isFinite(completionRatio)) {
           downloadControl.title = `Downloading: ${Math.floor(completedPortion * 100)}% (${formatReadableByteCount(transferredByteCount)})`;
         } else if (!expectedTotalCount) {
           downloadControl.title = `Downloading: ${formatReadableByteCount(transferredByteCount)}`;
@@ -1479,12 +1561,73 @@ function definePageEnhancements() {
       downloadControl.title = "点击下载";
       DownloadControls.syncVideoDownload(downloadControl, true);
     }
-    static async saveVideoDescriptor(selectedMediaDescriptor, downloadControl, postIdentifier) {
+    static videoFilename(mediaDescriptor, resource) {
+      return fillFilenamePattern(videoOutputNamePattern, {
+        author: mediaDescriptor.screen_name,
+        lastModifiedDate: resource.lastModifiedDate,
+        tweetId: mediaDescriptor.tweet_id,
+        name: resource.name,
+        extension: resource.extension
+      }).value;
+    }
+    static async saveHlsChoice(openedDropdown, mediaDescriptor, postIdentifier, choice, browserOnly) {
+      const downloadControl = openedDropdown.btn;
+      const suggestedName = MediaActions.videoFilename(mediaDescriptor, choice);
+      let fileHandle;
+      let pickerFailure;
+      try {
+        const ownerWindow = downloadControl.ownerDocument?.defaultView || window;
+        if (!browserOnly && typeof ownerWindow.showSaveFilePicker === "function") {
+          fileHandle = await ownerWindow.showSaveFilePicker({
+            suggestedName,
+            types: [{ description: "MP4 视频", accept: { "video/mp4": [".mp4"] } }]
+          });
+        }
+      } catch (error) {
+        if (error?.name === "AbortError") throw error;
+        pickerFailure = error;
+      }
+      if (!downloadControl.isConnected || PostContext.fromDescendant(downloadControl).id !== postIdentifier) {
+        throw new Error("当前帖子已变化，请重新打开视频菜单。");
+      }
+      if (!downloadControl.dataset.videoTaskKey) DownloadControls.attachVideoDownload(downloadControl, postIdentifier);
+      if (downloadControl.classList.contains("ujs-downloading")) throw new Error("当前视频正在下载，请勿重复操作。");
+      if (VideoSourceDropdown.visibleDropdown === openedDropdown) VideoSourceDropdown.dismissSourceList(true);
+      const taskId = downloadControl.dataset.downloadTaskId = downloadDiagnostics.start({ type: "hls", quality: choice.label });
+      if (pickerFailure) downloadDiagnostics.warn(taskId, "无法打开保存窗口，改用浏览器下载", { name: pickerFailure.name, message: pickerFailure.message });
+      const runningHls = { controller: new AbortController(), quality: choice.label, browserSave: !fileHandle };
+      DownloadControls.activeHlsDownloads.set(taskId, runningHls);
+      DownloadControls.clearControlFailure(downloadControl);
+      DownloadControls.markTransferActive(downloadControl);
+      try {
+        await MediaActions.saveVideoDescriptor(mediaDescriptor, downloadControl, postIdentifier, {
+          choice, fileHandle, signal: runningHls.controller.signal,
+          onBrowserSave: () => { runningHls.browserSave = true; }
+        });
+        if (downloadControl.dataset.isMultiMedia) {
+          downloadControl.classList.remove("ujs-downloading");
+        } else {
+          DownloadControls.showSavedControlState(downloadControl);
+        }
+      } catch (error) {
+        if (runningHls.controller.signal.aborted) {
+          downloadControl.classList.remove("ujs-downloading");
+          downloadControl.title = "已取消 HLS 下载，点击可重新下载";
+          DownloadControls.clearControlProgress(downloadControl);
+          DownloadControls.syncVideoDownload(downloadControl, true);
+        } else {
+          DownloadControls.markControlFailure({ btn: downloadControl, err: error });
+        }
+      } finally {
+        DownloadControls.activeHlsDownloads.delete(taskId);
+        if (VideoSourceDropdown.visibleDropdown?.runningHls === runningHls) VideoSourceDropdown.dismissSourceList();
+      }
+    }
+    static async saveVideoDescriptor(selectedMediaDescriptor, downloadControl, postIdentifier, hlsDownload) {
       if (!selectedMediaDescriptor) {
         throw new Error("Could not match this video to the tweet's media. Open the tweet and retry.");
       }
       const {
-        screen_name: creatorHandle,
         tweet_id: videoSourcePostKey,
         type_index: videoSequencePosition
       } = selectedMediaDescriptor;
@@ -1493,32 +1636,25 @@ function definePageEnhancements() {
       DownloadControls.markConnectionPending(downloadControl);
       let requestedResource;
       try {
-        requestedResource = await resolveAndFetchVideo(selectedMediaDescriptor, notifyTransferProgress, downloadTaskKey);
+        requestedResource = await resolveAndFetchVideo(selectedMediaDescriptor, notifyTransferProgress, downloadTaskKey, hlsDownload);
       } catch (caughtFailure) {
-        caughtFailure.message = "Video download failed.{ffHint}\n" + caughtFailure.message;
+        caughtFailure.message = (hlsDownload ? "HLS 备用下载失败，请重试或选择其他画质。\n" : "Video download failed.{ffHint}\n") + caughtFailure.message;
         throw caughtFailure;
       }
-      const {
-        blob: downloadPayload,
-        lastModifiedDate: resourceModifiedDate,
-        extension: outputFileSuffix,
-        name: entryName,
-        url: resourceAddress
-      } = requestedResource;
-      MediaActions.validatePayloadPresence(downloadPayload, resourceAddress);
-      downloadDiagnostics.info(downloadTaskKey, "视频文件已获取并通过校验", {
-        sizeBytes: downloadPayload.size,
-        type: downloadPayload.type
-      });
+      const { blob: downloadPayload, url: resourceAddress, writtenBytes } = requestedResource;
+      const outputBasename = (writtenBytes && hlsDownload?.fileHandle?.name) || MediaActions.videoFilename(selectedMediaDescriptor, requestedResource);
+      if (!writtenBytes) {
+        MediaActions.validatePayloadPresence(downloadPayload, resourceAddress);
+        downloadDiagnostics.info(downloadTaskKey, "视频文件已获取并通过校验", {
+          sizeBytes: downloadPayload.size,
+          type: downloadPayload.type
+        });
+        savePayloadToDevice(downloadPayload, outputBasename, resourceAddress, downloadTaskKey);
+      }
+      if (hlsDownload) {
+        downloadControl.title = writtenBytes ? "已写入所选文件" : "已交给浏览器保存，请在下载列表（Ctrl+J）中确认";
+      }
       DownloadControls.showCompletedProgress(downloadControl);
-      const outputBasename = fillFilenamePattern(videoOutputNamePattern, {
-        author: creatorHandle,
-        lastModifiedDate: resourceModifiedDate,
-        tweetId: videoSourcePostKey,
-        name: entryName,
-        extension: outputFileSuffix
-      }).value;
-      savePayloadToDevice(downloadPayload, outputBasename, resourceAddress, downloadTaskKey);
       downloadDiagnostics.info(downloadTaskKey, "更新下载历史");
       const previouslySaved = DownloadControls.controlHasSavedState(downloadControl);
       if (!previouslySaved) {
@@ -1553,9 +1689,9 @@ function definePageEnhancements() {
       }
       await waitForMilliseconds(125);
       DownloadControls.clearControlProgress(downloadControl);
-      downloadDiagnostics.info(downloadTaskKey, "下载流程结束（浏览器保存已触发）", {
+      downloadDiagnostics.info(downloadTaskKey, writtenBytes ? "视频文件已写入磁盘" : "下载流程结束（浏览器保存已触发）", {
         filename: outputBasename,
-        sizeBytes: downloadPayload.size
+        sizeBytes: writtenBytes || downloadPayload.size
       });
     }
     static validatePayloadPresence(downloadPayload, resourceAddress) {
@@ -2115,6 +2251,41 @@ div[aria-label="${imageAccessibilityLabel}"]:hover .ujs-btn-download,
   color: #0078b8;
   font-size: 12px;
 }
+.ujs-hls-download {
+  display: flex;
+  gap: 8px;
+  padding: 8px 12px 12px;
+}
+.ujs-hls-download select,
+.ujs-hls-download button {
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font: inherit;
+}
+.ujs-hls-download select {
+  flex: 1;
+  color: inherit;
+  background: var(--ujs-link-bg);
+  border: 1px solid var(--ujs-link-muted);
+}
+.ujs-hls-download button {
+  cursor: pointer;
+  background: #0078b8;
+  color: white;
+  border: 0;
+  font-weight: 600;
+}
+.ujs-hls-download button:only-child {
+  width: 100%;
+}
+.ujs-hls-download button:hover {
+  background: #006397;
+}
+.ujs-hls-download button:disabled {
+  cursor: wait;
+  opacity: .65;
+}
 .ujs-video-links-status {
   padding: 10px 14px;
   border-top: 1px solid var(--ujs-link-border);
@@ -2141,6 +2312,7 @@ div[aria-label="${imageAccessibilityLabel}"]:hover .ujs-btn-download,
 }
 .ujs-video-links-toggle:focus-visible,
 .ujs-video-links-menu button:focus-visible,
+.ujs-hls-download select:focus-visible,
 .ujs-video-links-menu input:focus-visible {
   outline: 2px solid #1d9bf0;
   outline-offset: -2px;
@@ -3168,6 +3340,50 @@ function createRuntimeUtilities({
     }
     return sourceChoiceDescriptors;
   }
+  async function readHlsDownloadChoices(addresses) {
+    if (typeof Mediabunny === "undefined") throw new Error("HLS 合并组件未加载，请在油猴中重新保存脚本并刷新页面。");
+    const results = await Promise.allSettled([...new Set(addresses)].map(async address => {
+      const response = await performPageRequest(address, {});
+      if (!response.ok) {
+        void response.body?.cancel().catch(() => {});
+        throw new Error(`HLS 播放列表请求失败（HTTP ${response.status}），请稍后重试。`);
+      }
+      const url = response.url || address;
+      const lines = (await response.text()).trim().split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+      if (lines[0] !== "#EXTM3U") throw new Error("未收到有效的 HLS 播放列表。");
+      const basename = new URL(url).pathname.split("/").pop().replace(/\.m3u8$/i, "") || "video";
+      const output = { url, extension: "mp4", lastModifiedDate: formatCalendarDate(new Date(), calendarOutputPattern) };
+      if (lines.some(line => line.startsWith("#EXTINF:"))) {
+        return [{ ...output, name: basename, label: "HLS · 原始画质", playlist: lines.join("\n"), pixels: 0, bitrate: 0 }];
+      }
+      const commonTags = lines.filter(line => line.startsWith("#") && !/^#EXT-X-(?:I-FRAME-)?STREAM-INF:/.test(line));
+      const choices = [];
+      for (let index = 0; index < lines.length; index++) {
+        const tag = lines[index];
+        if (!tag.startsWith("#EXT-X-STREAM-INF:")) continue;
+        const uri = lines[index + 1];
+        if (!uri || uri.startsWith("#")) continue;
+        const attributes = Object.fromEntries([...tag.matchAll(/([A-Z0-9-]+)=(?:"([^"]*)"|([^,]*))/g)].map(([, key, quoted, plain]) => [key, quoted ?? plain]));
+        const [width, height] = (attributes.RESOLUTION || "").split("x").map(Number);
+        const pixels = width * height || 0;
+        const bitrate = Number(attributes["AVERAGE-BANDWIDTH"] || attributes.BANDWIDTH) || 0;
+        const resolution = pixels ? `${width}x${height}` : "";
+        const quality = pixels ? `${width} × ${height}` : "HLS";
+        const label = bitrate ? `${quality} · ${Number((bitrate / 1000000).toFixed(2))} Mbps` : quality;
+        choices.push({
+          ...output, pixels, bitrate, label, resolution,
+          name: basename + (resolution ? "-" + resolution : ""),
+          requiresAudio: Boolean(attributes.AUDIO),
+          playlist: [...commonTags, tag, uri].join("\n")
+        });
+      }
+      if (!choices.length) throw new Error("未找到可下载的 HLS 画质。");
+      return choices;
+    }));
+    const choices = results.flatMap(result => result.status === "fulfilled" ? result.value : []);
+    if (!choices.length) throw results[0]?.reason || new Error("此视频没有 HLS 播放列表。");
+    return choices.sort((a, b) => b.pixels - a.pixels || b.bitrate - a.bitrate);
+  }
   async function copyAddressToClipboard(displayText) {
     if (typeof GM === "object" && GM && typeof GM.setClipboard === "function") {
       try {
@@ -3261,12 +3477,13 @@ function createRuntimeUtilities({
       throw failureCause;
     }
   }
-  async function resolveAndFetchVideo(selectedMediaDescriptor, notifyTransferProgress = null, downloadTaskKey) {
-    const resourceAddresses = [...new Set(selectedMediaDescriptor.download_urls || (selectedMediaDescriptor.download_url ? [selectedMediaDescriptor.download_url] : []))];
+  async function resolveAndFetchVideo(selectedMediaDescriptor, notifyTransferProgress = null, downloadTaskKey, hlsDownload) {
+    const resourceAddresses = hlsDownload ? [] : [...new Set(selectedMediaDescriptor.download_urls || (selectedMediaDescriptor.download_url ? [selectedMediaDescriptor.download_url] : []))];
+    const streamingAddresses = hlsDownload ? [hlsDownload.choice.url] : selectedMediaDescriptor.hls_urls || [];
     downloadDiagnostics.links(downloadTaskKey, selectedMediaDescriptor);
     downloadDiagnostics.info(downloadTaskKey, "准备下载候选地址", {
       mp4Count: resourceAddresses.length,
-      hlsCount: selectedMediaDescriptor.hls_urls?.length || 0
+      hlsCount: streamingAddresses.length
     });
     const attemptFailureMessages = [];
     for (const resourceAddress of resourceAddresses) {
@@ -3311,7 +3528,7 @@ function createRuntimeUtilities({
         }
       }
     }
-    for (const resourceAddress of selectedMediaDescriptor.hls_urls || []) {
+    for (const resourceAddress of streamingAddresses) {
       downloadDiagnostics.info(downloadTaskKey, "尝试 HLS 分片下载与合并", {
         url: downloadDiagnostics.url(resourceAddress)
       });
@@ -3325,7 +3542,7 @@ function createRuntimeUtilities({
           loaded: 0,
           total: 0
         });
-        return await assembleStreamingVideo(resourceAddress, forwardTransferUpdate, downloadTaskKey);
+        return await assembleStreamingVideo(resourceAddress, forwardTransferUpdate, downloadTaskKey, hlsDownload);
       } catch (failureCause) {
         downloadDiagnostics.warn(downloadTaskKey, "HLS 尝试失败", downloadDiagnostics.errorDetails(failureCause));
         attemptFailureMessages.push(failureCause.message);
@@ -3335,13 +3552,73 @@ function createRuntimeUtilities({
     }
     throw new Error(attemptFailureMessages.length ? [...new Set(attemptFailureMessages)].join("\n") : "This video has no accessible MP4 or HLS URL. Check login and tweet visibility, then reload the page.");
   }
-  async function assembleStreamingVideo(resourceAddress, notifyTransferProgress, downloadTaskKey) {
+  function createStreamingSource(resourceAddress, choice, downloadTaskKey, signal) {
+    async function fetchHlsResource(resource, options) {
+      const url = typeof resource === "string" ? resource : resource.url || String(resource);
+      const response = await performPageRequest(url, options);
+      if (!response.ok) {
+        downloadDiagnostics.warn(downloadTaskKey, "HLS 子请求失败", {
+          url: downloadDiagnostics.url(url),
+          status: response.status
+        });
+        void response.body?.cancel().catch(() => {});
+        const error = new Error(`HLS server HTTP ${response.status}`);
+        error.status = response.status;
+        throw error;
+      }
+      return response;
+    }
+    function getRetryDelay(attempt, error) {
+      if (signal?.aborted || attempt >= 3 || error?.status >= 400 && error.status < 500 && error.status !== 408) return null;
+      downloadDiagnostics.warn(downloadTaskKey, "HLS 子请求准备重试", {
+        attempt: attempt + 1,
+        ...downloadDiagnostics.errorDetails(error)
+      });
+      return 2 ** (attempt - 1);
+    }
+    async function loadSegment(url) {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          signal?.throwIfAborted();
+          const response = await fetchHlsResource(url, signal ? { signal } : {});
+          const bytes = new Uint8Array(await response.arrayBuffer());
+          const expected = Number(response.headers.get("content-length"));
+          if (!bytes.length || expected > 0 && expected !== bytes.length && !response.headers.has("content-encoding")) {
+            throw new Error("HLS 分片数据不完整。");
+          }
+          return bytes;
+        } catch (error) {
+          const delay = getRetryDelay(attempt, error);
+          if (delay === null) throw error;
+          await waitForMilliseconds(delay * 1000);
+        }
+      }
+    }
+    const recentSegments = new Map();
+    function getSegment(url) {
+      if (!recentSegments.has(url)) {
+        if (recentSegments.size >= 12) recentSegments.delete(recentSegments.keys().next().value);
+        recentSegments.set(url, loadSegment(url));
+      }
+      return recentSegments.get(url);
+    }
+    const httpOptions = { fetchFn: fetchHlsResource, getRetryDelay, maxCacheSize: 16 * 1024 * 1024 };
+    return new Mediabunny.CustomPathedSource(resourceAddress, ({ path, isRoot }) => {
+      if (isRoot && choice) return new Mediabunny.BufferSource(new TextEncoder().encode(choice.playlist));
+      if (!/\.m4s(?:[?#]|$)/i.test(path)) return new Mediabunny.UrlSource(path, httpOptions);
+      return new Mediabunny.CustomSource({
+        maxCacheSize: 0,
+        getSize: async () => (await getSegment(path)).byteLength,
+        read: async (start, end) => (await getSegment(path)).subarray(start, end)
+      });
+    });
+  }
+  async function assembleStreamingVideo(resourceAddress, notifyTransferProgress, downloadTaskKey, { choice, fileHandle, signal, onBrowserSave } = {}) {
     if (typeof Mediabunny === "undefined") {
       throw new Error("HLS support is unavailable. Reinstall this userscript so its required media library is loaded.");
     }
     const {
       Input: MediaInputSession,
-      UrlSource: RemoteMediaSource,
       HLS_FORMATS: STREAMING_INPUT_FORMATS,
       Output: MediaOutputSession,
       Mp4OutputFormat: MovieContainerWriter,
@@ -3350,36 +3627,14 @@ function createRuntimeUtilities({
     } = Mediabunny;
     const streamingInputSession = new MediaInputSession({
       formats: STREAMING_INPUT_FORMATS,
-      source: new RemoteMediaSource(resourceAddress, {
-        fetchFn: async (requestedResource, requestConfiguration) => {
-          const receivedResponse = await performPageRequest(typeof requestedResource === "string" ? requestedResource : requestedResource.url || String(requestedResource), requestConfiguration);
-          if (!receivedResponse.ok) {
-            downloadDiagnostics.warn(downloadTaskKey, "HLS 子请求失败", {
-              url: downloadDiagnostics.url(requestedResource),
-              status: receivedResponse.status
-            });
-            void receivedResponse.body?.cancel().catch(() => {});
-            const failureCause = new Error(`HLS server HTTP ${receivedResponse.status}`);
-            failureCause.status = receivedResponse.status;
-            throw failureCause;
-          }
-          return receivedResponse;
-        },
-        maxCacheSize: 16 * 1024 * 1024,
-        getRetryDelay: (failedAttemptCount, failureCause) => {
-          if (failedAttemptCount >= 2 || failureCause?.status >= 400 && failureCause.status < 500 && failureCause.status !== 408) {
-            return null;
-          }
-          downloadDiagnostics.warn(downloadTaskKey, "HLS 子请求准备重试", {
-            attempt: failedAttemptCount + 1,
-            ...downloadDiagnostics.errorDetails(failureCause)
-          });
-          return 0.5 * (failedAttemptCount + 1);
-        }
-      })
+      source: createStreamingSource(resourceAddress, choice, downloadTaskKey, signal)
     });
+    const cancelInput = () => streamingInputSession.dispose();
+    signal?.addEventListener("abort", cancelInput, { once: true });
     let remuxOperation;
+    let fileWriter;
     try {
+      signal?.throwIfAborted();
       const selectedVideoTrack = await streamingInputSession.getPrimaryVideoTrack();
       const selectedAudioTrack = await streamingInputSession.getPrimaryAudioTrack();
       downloadDiagnostics.info(downloadTaskKey, "HLS 轨道识别完成", {
@@ -3389,9 +3644,16 @@ function createRuntimeUtilities({
       if (!selectedVideoTrack) {
         throw new Error("The HLS playlist has no video track.");
       }
+      if (choice?.requiresAudio && (!selectedAudioTrack || !selectedVideoTrack.canBePairedWith(selectedAudioTrack))) {
+        throw new Error("找不到所选画质的配套音轨。");
+      }
       const selectedTracks = [selectedVideoTrack, selectedAudioTrack].filter(Boolean);
-      if ((await Promise.all(selectedTracks.map(selectedTrack => selectedTrack.isLive()))).some(Boolean)) {
-        throw new Error("This video is still live. Retry after the broadcast has ended.");
+      for (const track of selectedTracks) {
+        if (await track.isLive()) throw new Error("视频仍在直播中，请在直播结束后重试。");
+      }
+      if (choice?.resolution) {
+        const resolution = `${await selectedVideoTrack.getDisplayWidth()}x${await selectedVideoTrack.getDisplayHeight()}`;
+        if (resolution !== choice.resolution) throw new Error(`实际画质 ${resolution} 与所选的 ${choice.resolution} 不符。`);
       }
       const payloadFragments = [];
       let measuredByteCount = 0;
@@ -3400,14 +3662,15 @@ function createRuntimeUtilities({
           fastStart: "fragmented"
         }),
         target: new ChunkedOutputTarget(new WritableStream({
-          write({
+          async write({
             data: outputChunkBytes,
             position: outputWriteOffset
           }) {
             if (outputWriteOffset !== measuredByteCount) {
               throw new Error("Unexpected non-sequential MP4 output.");
             }
-            payloadFragments.push(new Blob([outputChunkBytes]));
+            if (fileWriter) await fileWriter.write(outputChunkBytes);
+            else payloadFragments.push(new Blob([outputChunkBytes]));
             measuredByteCount += outputChunkBytes.byteLength;
           }
         }), {
@@ -3427,37 +3690,52 @@ function createRuntimeUtilities({
       if (!remuxOperation.isValid || selectedTracks.some(selectedTrack => !remuxOperation.utilizedTracks.includes(selectedTrack))) {
         throw new Error("The HLS audio/video codecs cannot be saved together as MP4 without transcoding.");
       }
+      if (fileHandle) {
+        try {
+          fileWriter = await fileHandle.createWritable();
+        } catch (error) {
+          if (signal?.aborted || !["NotAllowedError", "SecurityError", "NotFoundError", "NoModificationAllowedError", "NotSupportedError", "TypeError"].includes(error?.name)) throw error;
+          downloadDiagnostics.warn(downloadTaskKey, "未能打开所选文件，改用浏览器下载", { name: error.name, message: error.message });
+          onBrowserSave?.();
+        }
+      }
       remuxOperation.onProgress = completionRatio => notifyTransferProgress?.({
         loaded: measuredByteCount,
         total: 0,
-        progress: completionRatio
+        progress: Math.min(completionRatio, 0.999)
       });
       downloadDiagnostics.info(downloadTaskKey, "开始下载 HLS 数据并合并 MP4");
       await remuxOperation.execute();
-      const downloadPayload = new Blob(payloadFragments, {
-        type: "video/mp4"
-      });
-      if (!downloadPayload.size) {
+      signal?.throwIfAborted();
+      if (!measuredByteCount) {
         throw new Error("The HLS download produced an empty video.");
       }
+      let writtenBytes = 0;
+      if (fileWriter) {
+        await fileWriter.close();
+        writtenBytes = measuredByteCount;
+        fileWriter = null;
+      }
       notifyTransferProgress?.({
-        loaded: downloadPayload.size,
-        total: downloadPayload.size,
+        loaded: measuredByteCount,
+        total: measuredByteCount,
         progress: 1
       });
       downloadDiagnostics.info(downloadTaskKey, "HLS 合并完成", {
-        sizeBytes: downloadPayload.size
+        sizeBytes: measuredByteCount
       });
-      const entryName = new URL(resourceAddress).pathname.split("/").pop().replace(/\.m3u8$/i, "") || "video";
+      const entryName = choice?.name || new URL(resourceAddress).pathname.split("/").pop().replace(/\.m3u8$/i, "") || "video";
       return {
-        blob: downloadPayload,
-        lastModifiedDate: formatCalendarDate(new Date(), calendarOutputPattern),
+        ...(writtenBytes ? { writtenBytes } : { blob: new Blob(payloadFragments, { type: "video/mp4" }) }),
+        lastModifiedDate: choice?.lastModifiedDate || formatCalendarDate(new Date(), calendarOutputPattern),
         extension: "mp4",
         name: entryName,
         url: resourceAddress
       };
     } finally {
-      if (remuxOperation && remuxOperation.state !== "done") {
+      signal?.removeEventListener("abort", cancelInput);
+      if (fileWriter) await fileWriter.abort().catch(() => {});
+      if (remuxOperation && !["done", "canceled"].includes(remuxOperation.state)) {
         await remuxOperation.cancel().catch(() => {});
       }
       streamingInputSession.dispose();
@@ -3872,6 +4150,7 @@ function createRuntimeUtilities({
     renderTemplateString: fillFilenamePattern,
     formatSizeWinLike: formatReadableByteCount,
     getVideoLinkOptions: describeVideoSourceChoices,
+    readHlsDownloadChoices,
     copyText: copyAddressToClipboard
   };
 }
