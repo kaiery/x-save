@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name        x'save
-// @version     1.0.8-2026.12.16
+// @version     1.0.10-2026.12.17
 // @namespace   kaiery.xsave
 // @description 为 X/Twitter 添加图片与视频下载按钮，支持多码率直链复制、下载历史和进度日志。高清直链下载失败时，可在「HLS 备用下载」中选择画质，脚本会自动将音视频合并为 MP4。无法打开保存窗口时，自动改用浏览器下载。
 // @match       https://twitter.com/*
@@ -29,7 +29,7 @@ const {
 } = readDiagnosticPreferences();
 const downloadDiagnostics = createDownloadDiagnostics();
 downloadDiagnostics.info(null, "脚本开始运行", {
-  version: "1.0.8-2026.12.16",
+  version: "1.0.10-2026.12.17",
   hlsLibraryLoaded: typeof Mediabunny !== "undefined"
 });
 const {
@@ -543,7 +543,39 @@ function definePageEnhancements() {
       const dropdownTopOffset = controlBounds.bottom + 8 + dropdownHeight <= window.innerHeight - 8 ? controlBounds.bottom + 8 : controlBounds.top - dropdownHeight - 8;
       openedDropdown.panel.style.top = Math.max(8, Math.min(dropdownTopOffset, window.innerHeight - dropdownHeight - 8)) + "px";
     }
-    static async presentSourceList(downloadControl, sourceDropdownToggle) {
+    static findCurrentControl(originalControl) {
+      if (originalControl.isConnected) return originalControl;
+      if (!originalControl.dataset.url) return;
+      const poster = originalControl.dataset.url.split("?")[0];
+      const matches = [...document.querySelectorAll(".ujs-btn-download.ujs-has-video-links[data-url]")].filter(control =>
+        control.dataset.isMultiMedia === originalControl.dataset.isMultiMedia && control.dataset.url.split("?")[0] === poster);
+      if (matches.length === 1) return matches[0];
+    }
+    static async retrySourceList(openedDropdown, retryButton) {
+      const { btn, status } = openedDropdown;
+      retryButton.disabled = true;
+      delete status.dataset.state;
+      status.textContent = "正在重新识别这条推文…";
+      // The feed can replace the player or add its permalink after mounting the video.
+      for (let attempt = 0; attempt <= 12; attempt++) {
+        if (VideoSourceDropdown.visibleDropdown !== openedDropdown) return;
+        const currentControl = VideoSourceDropdown.findCurrentControl(btn);
+        const toggle = currentControl?.querySelector(".ujs-video-links-toggle");
+        const postId = toggle && PostContext.fromDescendant(currentControl).id;
+        if (postId && (!openedDropdown.postId || openedDropdown.postId === postId)) {
+          VideoSourceDropdown.dismissSourceList();
+          return VideoSourceDropdown.presentSourceList(currentControl, toggle, { refresh: true });
+        }
+        if (attempt < 12) await waitForMilliseconds(125);
+      }
+      retryButton.disabled = false;
+      status.dataset.state = "error";
+      status.textContent = btn.isConnected
+        ? "仍未找到这条推文的链接，请打开推文详情后重试。"
+        : "首页的视频卡片已更新，请在当前视频上重新打开菜单。";
+      VideoSourceDropdown.alignSourceList(openedDropdown);
+    }
+    static async presentSourceList(downloadControl, sourceDropdownToggle, { refresh = false } = {}) {
       if (VideoSourceDropdown.visibleDropdown?.toggle === sourceDropdownToggle) {
         VideoSourceDropdown.dismissSourceList();
         return;
@@ -639,10 +671,9 @@ function definePageEnhancements() {
         type: "video-link-menu"
       });
       try {
-        const {
-          id: postIdentifier
-        } = PostContext.fromDescendant(downloadControl);
-        const mediaDescriptors = await PostService.readPostMediaDescriptors(postIdentifier, downloadTaskKey);
+        const { id: postIdentifier, author } = PostContext.fromDescendant(downloadControl);
+        openedDropdown.postId = postIdentifier;
+        const mediaDescriptors = await PostService.readPostMediaDescriptors(postIdentifier, downloadTaskKey, { author, refresh });
         if (VideoSourceDropdown.visibleDropdown !== openedDropdown) return;
         const videoDescriptors = downloadControl.dataset.isMultiMedia ? mediaDescriptors.filter(mediaDescriptor => mediaDescriptor.type === "video" && mediaDescriptor.tweet_id === postIdentifier) : [MediaActions.selectMatchingVideo(mediaDescriptors, downloadControl.dataset.url)].filter(Boolean);
         if (!videoDescriptors.length) throw new Error("未找到对应视频，请打开推文详情后重试。");
@@ -668,7 +699,8 @@ function definePageEnhancements() {
             ? "正在合并，请保持页面打开。完成后可在浏览器下载列表中查看。"
             : "正在写入所选文件，请保持页面打开。";
         } else {
-          operationStatus.textContent = entryCount ? "点击地址条目即可复制完整链接。" : "此视频未提供可用的 MP4 或 HLS 地址。";
+          if (!entryCount) throw new Error("此视频未提供可用的 MP4 或 HLS 地址。");
+          operationStatus.textContent = "点击地址条目即可复制完整链接。";
         }
         downloadDiagnostics.info(downloadTaskKey, "下载地址列表已显示", {
           count: entryCount
@@ -677,16 +709,17 @@ function definePageEnhancements() {
       } catch (failureCause) {
         if (VideoSourceDropdown.visibleDropdown !== openedDropdown) return;
         operationStatus.dataset.state = "error";
-        operationStatus.textContent = "获取地址失败：" + failureCause.message;
-        const retryQueryControl = document.createElement("button");
-        retryQueryControl.type = "button";
-        retryQueryControl.className = "ujs-video-links-retry";
-        retryQueryControl.textContent = "重试";
-        retryQueryControl.addEventListener("click", () => {
-          VideoSourceDropdown.dismissSourceList();
-          void VideoSourceDropdown.presentSourceList(downloadControl, sourceDropdownToggle);
-        });
-        sourceChoicesContainer.append(retryQueryControl);
+        operationStatus.textContent = openedDropdown.postId
+          ? "获取地址失败：" + failureCause.message
+          : "暂未找到这条推文的链接，请点击「重试」重新识别。";
+        if (failureCause.retryable !== false) {
+          const retryQueryControl = document.createElement("button");
+          retryQueryControl.type = "button";
+          retryQueryControl.className = "ujs-video-links-retry";
+          retryQueryControl.textContent = "重试";
+          retryQueryControl.addEventListener("click", () => void VideoSourceDropdown.retrySourceList(openedDropdown, retryQueryControl));
+          sourceChoicesContainer.append(retryQueryControl);
+        }
         downloadDiagnostics.error(downloadTaskKey, "获取下载地址失败", downloadDiagnostics.errorDetails(failureCause));
         VideoSourceDropdown.alignSourceList(openedDropdown);
       }
@@ -871,6 +904,14 @@ function definePageEnhancements() {
       DownloadControls.syncVideoDownload(downloadControl, true);
       downloadDiagnostics.error(downloadControl.dataset.downloadTaskId, "操作失败", downloadDiagnostics.errorDetails(caughtFailure));
       return caughtFailure;
+    }
+    static handleMediaLookupFailure(downloadControl, failure) {
+      DownloadControls.markControlFailure({
+        btn: downloadControl,
+        err: failure,
+        text: failure.retryable === false ? "" : "获取媒体信息失败。{ffHint}"
+      });
+      if (failure.retryable !== false) throw failure;
     }
     static markControlWarning({
       btn: downloadControl,
@@ -1442,21 +1483,16 @@ function definePageEnhancements() {
       const downloadTaskKey = downloadControl.dataset.downloadTaskId = downloadDiagnostics.start({
         type: "multimedia"
       });
+      const refresh = downloadControl.classList.contains("ujs-error");
       DownloadControls.clearControlFailure(downloadControl);
       DownloadControls.markTransferActive(downloadControl);
-      const {
-        id: postIdentifier
-      } = PostContext.fromDescendant(downloadControl);
+      const { id: postIdentifier, author } = PostContext.fromDescendant(downloadControl);
       let mediaDescriptors;
       try {
-        mediaDescriptors = await PostService.readPostMediaDescriptors(postIdentifier, downloadTaskKey);
+        mediaDescriptors = await PostService.readPostMediaDescriptors(postIdentifier, downloadTaskKey, { author, refresh });
         mediaDescriptors = mediaDescriptors.filter(selectedMediaDescriptor => selectedMediaDescriptor.tweet_id === postIdentifier);
       } catch (caughtFailure) {
-        throw DownloadControls.markControlFailure({
-          btn: downloadControl,
-          err: caughtFailure,
-          text: "API.getTweetMedias failed.{ffHint}"
-        });
+        return DownloadControls.handleMediaLookupFailure(downloadControl, caughtFailure);
       }
       if (interactionEvent.shiftKey) {
         MediaActions.printVideoSourceAddresses(mediaDescriptors.filter(mediaDescriptor => mediaDescriptor.type === "video"), downloadControl, downloadTaskKey);
@@ -1497,9 +1533,7 @@ function definePageEnhancements() {
       interactionEvent.preventDefault();
       interactionEvent.stopImmediatePropagation();
       const downloadControl = DownloadControls.findInteractionControl(interactionEvent);
-      const {
-        id: postIdentifier
-      } = PostContext.fromDescendant(downloadControl);
+      const { id: postIdentifier, author } = PostContext.fromDescendant(downloadControl);
       if (!downloadControl.dataset.videoTaskKey) DownloadControls.attachVideoDownload(downloadControl, postIdentifier);
       if (downloadControl.classList.contains("ujs-downloading")) {
         downloadDiagnostics.warn(downloadControl.dataset.downloadTaskId, "忽略重复点击，下载仍在进行");
@@ -1509,11 +1543,12 @@ function definePageEnhancements() {
         type: "video",
         poster: downloadDiagnostics.url(downloadControl.dataset.url)
       });
+      const refresh = downloadControl.classList.contains("ujs-error");
       DownloadControls.clearControlFailure(downloadControl);
       DownloadControls.markTransferActive(downloadControl);
       let selectedMediaDescriptor;
       try {
-        const mediaDescriptors = await PostService.readPostMediaDescriptors(postIdentifier, downloadTaskKey);
+        const mediaDescriptors = await PostService.readPostMediaDescriptors(postIdentifier, downloadTaskKey, { author, refresh });
         const videoDescriptors = mediaDescriptors.filter(mediaDescriptor => mediaDescriptor.type === "video");
         selectedMediaDescriptor = MediaActions.selectMatchingVideo(mediaDescriptors, downloadControl.dataset.url);
         traceEnabled && console.log("[ujs][_videoClickHandler] mediaEntry", selectedMediaDescriptor);
@@ -1524,11 +1559,7 @@ function definePageEnhancements() {
           mediaId: selectedMediaDescriptor?.media_id
         });
       } catch (caughtFailure) {
-        throw DownloadControls.markControlFailure({
-          btn: downloadControl,
-          err: caughtFailure,
-          text: "Video information request or parsing failed.{ffHint}"
-        });
+        return DownloadControls.handleMediaLookupFailure(downloadControl, caughtFailure);
       }
       try {
         if (interactionEvent.shiftKey && selectedMediaDescriptor) {
@@ -2597,52 +2628,62 @@ function readLocalizedLabels() {
 }
 function definePostContext() {
   class PostContext {
-    static postContainerSelector = `article, [role="article"], [data-testid="tweet"]`;
+    static rowSelector = `[role="article"], [data-testid="tweet"], [data-testid="cellInnerDiv"]`;
+    static postContainerSelector = `article, ${PostContext.rowSelector}`;
+    static linkSelector = `a[href*="/status/"], [data-href*="/status/"]`;
+    static permalinkPattern = /^(?:https:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com)?\/([a-z0-9_]+|i\/web)\/status\/(\d+)(?=[/?#]|$)/i;
     constructor({
       elem: contentElement,
       url: resourceAddress
     }) {
-      if (resourceAddress) {
-        this.elem = null;
-        this.url = resourceAddress;
-      } else {
-        this.elem = contentElement;
-        this.url = PostContext.locatePostAddress(contentElement);
+      this.elem = contentElement;
+      this.url = resourceAddress || PostContext.locatePostAddress(contentElement);
+    }
+    static containerOf(element) {
+      const container = element.closest(PostContext.postContainerSelector);
+      // X renders the body of a feed item inside a presentational article.
+      if (container?.matches('article[role="none"]')) {
+        return container.parentElement?.closest(PostContext.rowSelector) ?? container;
       }
+      return container;
+    }
+    static linkAddress(element) {
+      if (!element) return;
+      const address = element.getAttribute("data-href") || element.getAttribute("href");
+      if (PostContext.getPostId(address)) return address;
+      const postId = element.getAttribute("data-tweet-id") || element.getAttribute("data-post-id");
+      if (/^\d+$/.test(postId)) return `/i/status/${postId}`;
     }
     static fromDescendant(descendantElement) {
-      const resourceAddress = descendantElement.closest(`a[href*="/status/"]`)?.href;
-      if (PostContext.getPostId(resourceAddress)) {
-        return new PostContext({
-          url: resourceAddress
-        });
-      }
-      const contentElement = descendantElement.closest(PostContext.postContainerSelector);
-      if (!contentElement) {
-        traceEnabled && console.log("[ujs][Tweet.of]", "No-tweet elem");
-      }
+      const contentElement = PostContext.containerOf(descendantElement);
+      const link = descendantElement.closest(`${PostContext.linkSelector}, [data-tweet-id], [data-post-id]`);
+      const address = PostContext.linkAddress(link);
       return new PostContext({
-        elem: contentElement
+        elem: contentElement,
+        url: !contentElement || (link && contentElement.contains(link)) ? address : undefined
       });
     }
     static locatePostAddress(contentElement) {
-      if (!contentElement) {
-        traceEnabled && console.log("[ujs][Tweet.getUrl]", "Opened full screen image");
-        return location.href;
+      if (!contentElement) return location.href;
+      const ownAddress = PostContext.linkAddress(contentElement);
+      if (ownAddress) return ownAddress;
+      const links = [...contentElement.querySelectorAll(PostContext.linkSelector)].filter(link =>
+        PostContext.containerOf(link) === contentElement && PostContext.linkAddress(link));
+      const permalink = links.find(link => link.querySelector("time") || link.id.endsWith("-time"))
+        ?? links.find(link => link.getAttribute("aria-hidden") === "true");
+      if (permalink) return PostContext.linkAddress(permalink);
+      if (contentElement.matches("article") && !contentElement.matches(PostContext.rowSelector)) {
+        const row = contentElement.parentElement?.closest(`${PostContext.rowSelector}, [data-href*="/status/"], [data-tweet-id], [data-post-id]`);
+        const outerAddress = PostContext.linkAddress(row) || PostContext.linkAddress(row?.querySelector(':scope > a[aria-hidden="true"][href*="/status/"]'));
+        if (outerAddress) return outerAddress;
       }
-      const postPermalinks = [...contentElement.querySelectorAll(`a[href*="/status/"]`)].filter(anchor => {
-        return anchor.closest(PostContext.postContainerSelector) === contentElement && PostContext.getPostId(anchor.href);
-      });
-      const timestampLink = postPermalinks.find(anchor => anchor.querySelector("time"));
-      return timestampLink?.href ?? postPermalinks[0]?.href ?? location.href;
+      return PostContext.linkAddress(links[0]) || location.href;
     }
     static getPostId(resourceAddress) {
-      if (resourceAddress) {
-        return resourceAddress.match(/^https:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/(?:[a-z0-9_]+|i\/web)\/status\/(\d+)(?=[/?#]|$)/i)?.[1];
-      }
+      return resourceAddress?.match(PostContext.permalinkPattern)?.[2];
     }
     get author() {
-      return this.url.match(/(?<=(twitter|x)\.com\/).+?(?=\/)/)?.[0];
+      return this.url?.match(PostContext.permalinkPattern)?.[1];
     }
     get id() {
       return PostContext.getPostId(this.url);
@@ -2651,9 +2692,8 @@ function definePostContext() {
   return PostContext;
 }
 function definePostService() {
+  class MissingPostDataError extends Error {}
   class PostService {
-    static anonymousSessionToken = readCookieValue("gt");
-    static requestForgeryToken = readCookieValue("ct0");
     static anonymousAuthorizationHeader = "Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
     static async extractClientAuthorization() {
       const clientBundleAddress = [...document.querySelectorAll("script")].find(candidateEntry => candidateEntry.src.match(/https:\/\/abs\.twimg\.com\/responsive-web\/client-web\/main[\w.]*\.js/)).src;
@@ -2676,7 +2716,8 @@ function definePostService() {
       return PostService.authorization;
     }
     static cachedServiceDocuments = new Map();
-    static evictOldestServiceDocument() {
+    static cacheServiceDocument(address, serviceDocument) {
+      PostService.cachedServiceDocuments.set(address, serviceDocument);
       if (PostService.cachedServiceDocuments.size > 16) {
         PostService.cachedServiceDocuments.delete(PostService.cachedServiceDocuments.keys().next().value);
       }
@@ -2684,25 +2725,17 @@ function definePostService() {
     static async requestServiceDocument(resourceAddress, downloadTaskKey) {
       const normalizedResourceLocation = resourceAddress.toString();
       traceEnabled && console.log("[ujs][apiRequest]", normalizedResourceLocation);
-      if (PostService.cachedServiceDocuments.has(normalizedResourceLocation)) {
-        if (downloadTaskKey) downloadDiagnostics.info(downloadTaskKey, "使用缓存的推文接口响应");
-        traceEnabled && console.log("[ujs][apiRequest] Use cached API request", normalizedResourceLocation);
-        return PostService.cachedServiceDocuments.get(normalizedResourceLocation);
-      }
-      const authorizationHeaderValue = PostService.anonymousAuthorizationHeader;
-      traceEnabled && sessionStorage.setItem("guestAuthorization", PostService.anonymousAuthorizationHeader);
-      traceEnabled && sessionStorage.setItem("authorization", PostService.authorization);
-      traceEnabled && sessionStorage.setItem("x-csrf-token", PostService.requestForgeryToken);
-      traceEnabled && sessionStorage.setItem("x-guest-token", PostService.anonymousSessionToken);
+      const guestToken = readCookieValue("gt");
+      const csrfToken = readCookieValue("ct0");
       const requestHeaderBag = new Headers({
-        authorization: authorizationHeaderValue,
-        "x-csrf-token": PostService.requestForgeryToken,
+        authorization: PostService.anonymousAuthorizationHeader,
         "x-twitter-client-language": "en",
         "x-twitter-active-user": "yes",
         "content-type": "application/json"
       });
-      if (PostService.anonymousSessionToken) {
-        requestHeaderBag.append("x-guest-token", PostService.anonymousSessionToken);
+      if (csrfToken) requestHeaderBag.set("x-csrf-token", csrfToken);
+      if (guestToken) {
+        requestHeaderBag.append("x-guest-token", guestToken);
       } else {
         requestHeaderBag.append("x-twitter-auth-type", "OAuth2Session");
       }
@@ -2713,7 +2746,8 @@ function definePostService() {
       const stopWaitHeartbeat = downloadDiagnostics.wait(downloadTaskKey, "推文接口请求或响应解析");
       try {
         const receivedResponse = await performPageRequest(normalizedResourceLocation, {
-          headers: requestHeaderBag
+          headers: requestHeaderBag,
+          cache: "no-store"
         });
         if (downloadTaskKey) downloadDiagnostics.info(downloadTaskKey, "推文接口返回响应", {
           status: receivedResponse.status,
@@ -2727,12 +2761,8 @@ function definePostService() {
           throw requestFailure;
         }
         serviceDocument = await receivedResponse.json();
-        if (receivedResponse.ok) {
-          traceEnabled && console.log("[ujs][apiRequest]", "Cache API request", normalizedResourceLocation);
-          PostService.evictOldestServiceDocument();
-          PostService.cachedServiceDocuments.set(normalizedResourceLocation, serviceDocument);
-        }
       } catch (caughtFailure) {
+        if (caughtFailure.name === "SyntaxError") throw new MissingPostDataError("X 返回的数据为空或格式异常。", { cause: caughtFailure });
         console.error("[ujs][apiRequest]", normalizedResourceLocation);
         console.error("[ujs][apiRequest]", caughtFailure);
         throw caughtFailure;
@@ -2760,18 +2790,29 @@ function definePostService() {
         tweetUser: postCreatorDocument
       };
     }
+    static findSinglePost(serviceDocument, referencedPostKey, requireId = false) {
+      const entry = serviceDocument?.data?.tweetResult ?? serviceDocument?.data?.tweet_result_by_rest_id;
+      const post = entry?.result?.tweet ?? entry?.result;
+      const postId = post?.rest_id ?? post?.legacy?.id_str ?? entry?.rest_id;
+      if (entry?.rest_id && entry.rest_id !== referencedPostKey) return;
+      if ((requireId || postId) && postId !== referencedPostKey) return;
+      return post;
+    }
     static decodeSinglePost(serviceDocument, referencedPostKey) {
-      let postResultDocument = (serviceDocument?.data?.tweetResult ?? serviceDocument?.data?.tweet_result_by_rest_id)?.result;
-      if (postResultDocument?.tweet) {
-        postResultDocument = postResultDocument.tweet;
+      const postResultDocument = PostService.findSinglePost(serviceDocument, referencedPostKey);
+      if (postResultDocument?.__typename === "TweetUnavailable" && (postResultDocument.unavailable_reason ?? postResultDocument.reason) === "Suspended") {
+        const failure = new Error("发帖账号已被冻结，X 暂不提供这条推文的媒体地址。");
+        failure.retryable = false;
+        throw failure;
       }
       if (postResultDocument?.tombstone?.__typename === "BlurredMediaTombstone") {
         throw new Error("X 未向当前会话提供此帖子的媒体。请先确认视频能在 X 网页中播放。");
       }
       const postCreatorDocument = postResultDocument?.core?.user_results?.result;
-      if (!postCreatorDocument || (!postResultDocument.legacy && !postResultDocument.details)) {
+      if (!postCreatorDocument || (!postResultDocument.legacy && !postResultDocument.details && !postResultDocument.media_entities2?.length)) {
         const serviceFailureSummary = serviceDocument?.errors?.map(failureCause => failureCause.message).filter(Boolean).join("; ");
-        throw new Error(`No accessible tweet data for ${referencedPostKey}. ${serviceFailureSummary || "Check login and tweet visibility."}`);
+        if (serviceFailureSummary) throw new Error(`X 未返回推文 ${referencedPostKey} 的数据：${serviceFailureSummary}`);
+        throw new MissingPostDataError("X 未返回这条推文的媒体信息，请打开原帖确认是否可见。");
       }
       const legacyPostFields = postResultDocument.legacy ?? {};
       return {
@@ -2877,39 +2918,12 @@ function definePostService() {
       traceEnabled && console.log("[ujs][parseTweetLegacyMedias] medias", mediaDescriptors);
       return mediaDescriptors;
     }
-    static async readPostMediaDescriptors(referencedPostKey, downloadTaskKey) {
-      if (!/^\d+$/.test(referencedPostKey)) throw new Error("无法识别推文，请打开推文详情后重试。");
-      const resourceAddress = PostService.buildSinglePostRequest(referencedPostKey);
-      const postPageAddress = `https://${platformHostLabel}.com/i/status/${referencedPostKey}`;
-      if (downloadTaskKey) downloadDiagnostics.info(downloadTaskKey, "开始获取视频信息", {
-        tweetId: referencedPostKey
-      });
-      let serviceDocument = PostService.cachedServiceDocuments.get(postPageAddress);
-      let loadedFromPage = false;
-      if (!serviceDocument) {
-        try {
-          serviceDocument = await PostService.requestServiceDocument(resourceAddress, downloadTaskKey);
-        } catch (requestFailure) {
-          if (![400, 404, 410, 422].includes(requestFailure.status)) throw requestFailure;
-          downloadDiagnostics.info(downloadTaskKey, "推文接口请求失败，尝试读取推文页面", { status: requestFailure.status });
-          try {
-            serviceDocument = await PostService.readPostPageDocument(postPageAddress, referencedPostKey);
-          } catch (pageFailure) {
-            throw new Error(`${requestFailure.message}。推文页面读取失败：${pageFailure.message}`, { cause: pageFailure });
-          }
-          loadedFromPage = true;
-        }
-      }
-      traceEnabled && console.log("[ujs][getTweetMedias]", serviceDocument, JSON.stringify(serviceDocument));
+    static decodePostMedia(serviceDocument, referencedPostKey) {
       const {
         tweetResult: postResultDocument,
         tweetLegacy: legacyPostFields,
         tweetUser: postCreatorDocument
       } = PostService.decodeSinglePost(serviceDocument, referencedPostKey);
-      if (loadedFromPage) {
-        PostService.evictOldestServiceDocument();
-        PostService.cachedServiceDocuments.set(postPageAddress, serviceDocument);
-      }
       let resolvedResult = PostService.decodeMediaDescriptors(postResultDocument, legacyPostFields, postCreatorDocument);
       if (postResultDocument.quoted_status_result && postResultDocument.quoted_status_result.result) {
         let quotedPostResult = postResultDocument.quoted_status_result.result;
@@ -2920,6 +2934,38 @@ function definePostService() {
         if (quotedPostCreator) {
           resolvedResult = [...resolvedResult, ...PostService.decodeMediaDescriptors(quotedPostResult, quotedPostResult.legacy ?? {}, quotedPostCreator)];
         }
+      }
+      if (!resolvedResult.some(media => media.download_url || media.hls_urls?.length)) {
+        throw new MissingPostDataError("这条推文没有可用的媒体地址，请打开原帖确认后重试。");
+      }
+      return resolvedResult;
+    }
+    static async readPostMediaDescriptors(referencedPostKey, downloadTaskKey, { author, refresh = false } = {}) {
+      if (!/^\d+$/.test(referencedPostKey)) throw new Error("无法识别推文，请打开推文详情后重试。");
+      if (downloadTaskKey) downloadDiagnostics.info(downloadTaskKey, "开始获取视频信息", {
+        tweetId: referencedPostKey, refresh
+      });
+      if (refresh) PostService.cachedServiceDocuments.delete(referencedPostKey);
+      let serviceDocument = PostService.cachedServiceDocuments.get(referencedPostKey);
+      if (serviceDocument) {
+        if (downloadTaskKey) downloadDiagnostics.info(downloadTaskKey, "使用缓存的推文信息");
+        return PostService.decodePostMedia(serviceDocument, referencedPostKey);
+      }
+      let resolvedResult;
+      try {
+        serviceDocument = await PostService.requestServiceDocument(PostService.buildSinglePostRequest(referencedPostKey), downloadTaskKey);
+        resolvedResult = PostService.decodePostMedia(serviceDocument, referencedPostKey);
+      } catch (failure) {
+        if (!(failure instanceof MissingPostDataError) && ![400, 404, 410, 422].includes(failure.status)) throw failure;
+        downloadDiagnostics.info(downloadTaskKey, "推文接口未提供可用数据，尝试读取推文页面", {
+          tweetId: referencedPostKey, status: failure.status
+        });
+        const owner = /^[a-z0-9_]{1,15}$/i.test(author || "") ? author : "i";
+        const postPageAddress = `https://${platformHostLabel}.com/${owner}/status/${referencedPostKey}`;
+        ({ serviceDocument, resolvedResult } = await PostService.readPostPageDocument(postPageAddress, referencedPostKey));
+      }
+      if (resolvedResult.every(media => media.download_url || media.hls_urls?.length)) {
+        PostService.cacheServiceDocument(referencedPostKey, serviceDocument);
       }
       if (downloadTaskKey) downloadDiagnostics.info(downloadTaskKey, "推文媒体解析完成", {
         mediaCount: resolvedResult.length,
@@ -2933,24 +2979,32 @@ function definePostService() {
       return resolvedResult;
     }
     static async readPostPageDocument(postPageAddress, referencedPostKey) {
-      const response = await performPageRequest(postPageAddress);
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const pageMarkup = await response.text();
-      // X serializes the post response as a JSON string inside the page's hydration data.
-      for (const [, serializedResult] of pageMarkup.matchAll(/kind\s*:\s*"Result\.Ok"\s*,\s*value\s*:\s*("(?:[^"\\]|\\[\s\S])*")/g)) {
-        if (!serializedResult.includes("tweet_result_by_rest_id") || !serializedResult.includes(referencedPostKey)) continue;
+      const idAddress = `https://${platformHostLabel}.com/i/status/${referencedPostKey}`;
+      for (const address of new Set([postPageAddress, idAddress])) {
+        const response = await performPageRequest(address, { cache: "no-store" });
+        if (!response.ok) throw new Error(`无法读取原帖（HTTP ${response.status}），请确认当前账号能否查看。`);
+        const post = PostService.decodePostPage(await response.text(), referencedPostKey);
+        if (post) return post;
+      }
+      throw new Error("X 未返回这条推文的媒体信息，请打开原帖确认是否可见。");
+    }
+    static decodePostPage(pageMarkup, referencedPostKey) {
+      // The page may contain multiple records for one ID, including a preview without variants.
+      for (const [, serializedResult] of pageMarkup.matchAll(/\bkind"?\s*:\s*(?:0|"Result\.Ok")\s*,\s*"?value"?\s*:\s*("(?:[^"\\]|\\[\s\S])*")/g)) {
+        if (!serializedResult.includes(referencedPostKey) || !/tweet_result_by_rest_id|tweetResult/.test(serializedResult)) continue;
         let serviceDocument;
         try {
           serviceDocument = JSON.parse(JSON.parse(serializedResult));
         } catch {
           continue;
         }
-        const postEntry = serviceDocument?.data?.tweet_result_by_rest_id;
-        const post = postEntry?.result?.tweet ?? postEntry?.result;
-        if (post?.rest_id === referencedPostKey && post.core?.user_results?.result) return serviceDocument;
-        if (postEntry?.rest_id === referencedPostKey && post?.tombstone?.__typename === "BlurredMediaTombstone") return serviceDocument;
+        if (!PostService.findSinglePost(serviceDocument, referencedPostKey, true)) continue;
+        try {
+          return { serviceDocument, resolvedResult: PostService.decodePostMedia(serviceDocument, referencedPostKey) };
+        } catch (failure) {
+          if (!(failure instanceof MissingPostDataError)) throw failure;
+        }
       }
-      throw new Error("页面中没有找到对应的推文数据，请确认当前账号可以查看该推文。");
     }
     static timelineQueryIdentifier = "_8aYOgEDz35BrBcBal1-_w";
     static profileQueryIdentifier = "1VOOyvKkiI3FMmkeDNxM9A";
@@ -3092,7 +3146,11 @@ function definePostService() {
       parsedResourceAddress.searchParams.set("features", JSON.stringify(serviceFeatureFlags));
       parsedResourceAddress.searchParams.set("fieldToggles", JSON.stringify(serviceFieldOptions));
       const resourceAddress = parsedResourceAddress.toString();
-      const serviceDocument = await PostService.requestServiceDocument(resourceAddress);
+      let serviceDocument = PostService.cachedServiceDocuments.get(resourceAddress);
+      if (!serviceDocument) {
+        serviceDocument = await PostService.requestServiceDocument(resourceAddress);
+        if (serviceDocument?.data?.user?.result) PostService.cacheServiceDocument(resourceAddress, serviceDocument);
+      }
       traceEnabled && console.log("[ujs][getUserInfo][json]", serviceDocument);
       return serviceDocument.data.user.result.legacy.entities.url?.urls[0].expanded_url;
     }
@@ -3820,7 +3878,6 @@ function createRuntimeUtilities({
     return injectedStylesheet;
   }
   function readCookieValue(entryName) {
-    traceEnabled && console.log("[ujs][getCookie]", document.cookie);
     const matchingExpression = new RegExp(`(?<=${entryName}=)[^;]+`);
     return document.cookie.match(matchingExpression)?.[0];
   }
